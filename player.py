@@ -4,72 +4,97 @@ from pathlib import Path
 
 import vlc
 
-EXTENSIONS = {".mp3", ".flac", ".ogg", ".wav", ".m4a", ".opus"}
-music_dir = Path(sys.argv[1]).expanduser() if len(sys.argv) > 1 else Path.home() / "Music"
+BASE = Path(__file__).resolve().parent
+ART = BASE / "arte.txt"
+EXT = {".mp3", ".flac", ".ogg", ".wav", ".m4a", ".opus"}
 
 
-def timestamp(ms):
-    seconds = max(0, ms // 1000)
+def clock(ms):
+    seconds = max(0, ms) // 1000
     return f"{seconds // 60:02}:{seconds % 60:02}"
 
 
-def interface(screen, tracks, player):
+def choose_folder():
+    print("DJ RPH / MEDIOS")
+    print("1. Musica")
+    print("2. Carpeta personalizada")
+    choice = input("> ").strip()
+    if choice == "1":
+        return Path.home() / "Music"
+    if choice == "2":
+        return Path(input("Ruta de la carpeta: ").strip()).expanduser()
+    sys.exit("Opcion no valida.")
+
+
+def interface(scr, tracks, player):
     curses.curs_set(0)
-    screen.timeout(200)
+    scr.keypad(True)
+    scr.timeout(150)
+    color = 0
     if curses.has_colors():
         curses.start_color()
         curses.use_default_colors()
         curses.init_pair(1, curses.COLOR_CYAN, -1)
-        curses.init_pair(2, curses.COLOR_BLUE, -1)
-    cyan = curses.color_pair(1) | curses.A_BOLD
-    blue = curses.color_pair(2)
-    selected = 0
-    current = -1
+        color = curses.color_pair(1) | curses.A_BOLD
+
+    art = ART.read_text(encoding="utf-8").splitlines() if ART.exists() else []
+    current = selected = 0
+    volume = 70
 
     def play(index):
         nonlocal current, selected
         current = selected = index % len(tracks)
-        player.set_media(vlc.Media(str(tracks[current])))
+        media = vlc.Media(str(tracks[current]))
+        player.set_media(media)
+        media.release()
         player.play()
 
-    def put(y, text, style=0):
-        height, width = screen.getmaxyx()
-        if 0 <= y < height and width > 1:
+    def put(y, x, text, style=0, limit=None):
+        h, w = scr.getmaxyx()
+        n = min(w - x - 1, limit if limit is not None else w)
+        if 0 <= y < h and 0 <= x < w and n > 0:
             try:
-                screen.addnstr(y, 1, text, width - 2, style)
+                scr.addnstr(y, x, text, n, style)
             except curses.error:
                 pass
 
-    player.audio_set_volume(70)
+    player.audio_set_volume(volume)
     play(0)
     while True:
         if player.get_state() == vlc.State.Ended:
             play(current + 1)
 
-        screen.erase()
-        height, width = screen.getmaxyx()
-        elapsed = max(0, player.get_time())
-        duration = max(0, player.get_length())
-        put(0, "  NEON PLAYER  /  Biblioteca", cyan)
-        put(1, "─" * max(0, width - 3), blue)
-        put(2, f"  {tracks[current].stem}", cyan)
-        bar_width = max(1, min(40, width - 4))
-        filled = min(bar_width, int(bar_width * elapsed / duration)) if duration else 0
-        put(3, "█" * filled + "░" * (bar_width - filled), cyan)
-        put(4, f"{timestamp(elapsed)} / {timestamp(duration)}   Vol: {player.audio_get_volume()}%")
-        put(6, "  CANCIONES", cyan)
-
-        rows = max(0, height - 10)
-        start = max(0, selected - rows + 1)
-        for row, i in enumerate(range(start, min(len(tracks), start + rows))):
-            marker = ">" if i == selected else " "
-            playing = "*" if i == current else " "
-            put(7 + row, f"{marker}{playing} {tracks[i].stem}", cyan if i == selected else 0)
-        put(height - 2, "↑↓ Lista  Enter: play  Espacio: pausa", blue)
-        put(height - 1, "N/P: pista  ←→: salto  +/-: volumen  Q: salir", blue)
-        screen.refresh()
-
-        key = screen.getch()
+        scr.erase()
+        h, w = scr.getmaxyx()
+        if h < 14 or w < 48:
+            put(0, 1, "Amplia la terminal. Q: salir")
+        else:
+            split = max(26, int(w * 0.58))
+            left = split - 3
+            elapsed = max(0, player.get_time())
+            duration = max(0, player.get_length())
+            filled = min(left, int(left * elapsed / duration)) if duration else 0
+            put(0, 1, "DJ RPH / REPRODUCTOR", color)
+            put(1, 1, tracks[current].stem, color, left)
+            put(2, 1, "#" * filled + "-" * (left - filled), color)
+            put(3, 1, f"{clock(elapsed)} / {clock(duration)}  Vol {volume}%", 0, left)
+            put(5, 1, "MEDIOS / CANCIONES", color, left)
+            rows = h - 9
+            start = max(0, selected - rows + 1)
+            for row, i in enumerate(range(start, min(len(tracks), start + rows))):
+                mark = ">" if i == selected else " "
+                playing = "*" if i == current else " "
+                put(6 + row, 1, f"{mark}{playing} {tracks[i].stem}",
+                    color if i == selected else 0, left)
+            for y in range(1, h - 2):
+                put(y, split, "|", color)
+            put(1, split + 2, "ARTE", color)
+            for i, line in enumerate(art[:h - 5]):
+                put(i + 3, split + 2, line, color)
+            put(h - 2, 1, "Flechas: elegir/salto  Enter: play  Espacio: pausa")
+            put(h - 1, 1, "N/P: pista  +/-: volumen  Q: salir", color)
+        scr.refresh()
+        key = scr.getch()
         if key in (ord("q"), ord("Q")):
             break
         elif key == curses.KEY_UP:
@@ -84,20 +109,23 @@ def interface(screen, tracks, player):
             play(current + 1)
         elif key in (ord("p"), ord("P")):
             play(current - 1)
-        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT) and duration:
-            delta = 5000 if key == curses.KEY_RIGHT else -5000
-            player.set_time(min(duration - 1, max(0, elapsed + delta)))
+        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+            duration = player.get_length()
+            if duration > 0:
+                delta = 5000 if key == curses.KEY_RIGHT else -5000
+                player.set_time(min(duration - 1, max(0, player.get_time() + delta)))
         elif key in (ord("+"), ord("-")):
-            delta = 5 if key == ord("+") else -5
-            player.audio_set_volume(max(0, min(100, player.audio_get_volume() + delta)))
+            volume = max(0, min(100, volume + (5 if key == ord("+") else -5)))
+            player.audio_set_volume(volume)
 
 
 if __name__ == "__main__":
-    if not music_dir.is_dir():
-        sys.exit(f"No existe la carpeta: {music_dir}")
-    tracks = sorted(p for p in music_dir.rglob("*") if p.suffix.lower() in EXTENSIONS and p.is_file())
+    folder = Path(sys.argv[1]).expanduser() if len(sys.argv) > 1 else choose_folder()
+    if not folder.is_dir():
+        sys.exit(f"No existe la carpeta: {folder}")
+    tracks = sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in EXT)
     if not tracks:
-        sys.exit(f"No encontré canciones en {music_dir}")
+        sys.exit(f"No hay canciones compatibles en {folder}")
     instance = vlc.Instance("--no-video", "--quiet")
     player = instance.media_player_new()
     try:
