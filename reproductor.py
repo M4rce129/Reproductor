@@ -19,6 +19,7 @@ AUDIO = {".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".aac", ".wma"}
 
 class Explorador(DirectoryTree):
     def filter_paths(self, paths):
+        # Mantiene visibles las carpetas para navegar, pero oculta archivos no reproducibles.
         return [p for p in paths if not p.name.startswith(".")
                 and (p.is_dir() or p.suffix.lower() in AUDIO)]
 
@@ -30,6 +31,7 @@ class Espectro(Widget):
         ancho = max(1, self.content_size.width // 2)
         nuevos = np.zeros(ancho)
         if muestras is not None and len(muestras) == 4096:
+            # Agrupa la FFT en bandas logaritmicas para representar mejor las frecuencias graves.
             mono = muestras.mean(axis=1) / 32768
             fft = np.abs(np.fft.rfft(mono * np.hanning(4096))) / 1024
             bordes = np.geomspace(40, 16000, ancho + 1) * 4096 / FREC
@@ -136,6 +138,7 @@ class Reproductor(App):
             self.stream.close()
 
     def sonar(self, salida, frames, tiempo, estado) -> None:
+        # PortAudio solicita bloques en su propio hilo; el silencio inicial evita audio residual.
         salida.fill(0)
         datos = self.datos
         if datos is None or self.pausado:
@@ -152,6 +155,7 @@ class Reproductor(App):
         if not ruta.is_file():
             self.notify("La pista seleccionada ya no existe", severity="error")
             return
+        # Cada seleccion incrementa el numero para descartar decodificaciones anteriores tardias.
         self.peticion += 1
         self.datos = None
         self.ruta = ruta
@@ -159,6 +163,7 @@ class Reproductor(App):
 
     @work(thread=True)
     def decodificar(self, ruta: Path, numero: int) -> None:
+        # La decodificacion puede tardar; el worker evita bloquear la interfaz.
         orden = ["ffmpeg", "-v", "quiet", "-i", str(ruta), "-vn",
                  "-f", "s16le", "-ac", "2", "-ar", str(FREC), "-"]
         try:
@@ -196,6 +201,7 @@ class Reproductor(App):
                 timeout=10,
             )
             return
+        # FFmpeg entrega muestras intercaladas izquierda/derecha en PCM de 16 bits.
         datos = plano.reshape(-1, 2)
         self.call_from_thread(self.empezar, datos, numero)
 
@@ -206,6 +212,7 @@ class Reproductor(App):
             self.datos = datos
 
     def tic(self) -> None:
+        # Actualiza la informacion y el espectro 20 veces por segundo.
         datos = self.datos
         muestras = None
         if datos is not None:
