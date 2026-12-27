@@ -90,7 +90,8 @@ class Reproductor(App):
 
     def __init__(self, carpeta: str) -> None:
         super().__init__()
-        self.carpeta = carpeta
+        ruta_carpeta = Path(carpeta).expanduser()
+        self.carpeta = str(ruta_carpeta if ruta_carpeta.is_dir() else Path.home())
         self.datos = None
         self.pos = 0
         self.pausado = False
@@ -118,9 +119,16 @@ class Reproductor(App):
         self.query_one(Explorador).border_title = "Archivos"
         self.query_one(Espectro).border_title = "Espectro"
         self.query_one(Explorador).focus()
-        self.stream = sd.OutputStream(samplerate=FREC, channels=2, dtype="float32",
-                                      callback=self.sonar)
-        self.stream.start()
+        try:
+            self.stream = sd.OutputStream(samplerate=FREC, channels=2, dtype="float32",
+                                          callback=self.sonar)
+            self.stream.start()
+        except (OSError, sd.PortAudioError) as error:
+            self.notify(
+                f"No pude abrir el dispositivo de audio: {error}",
+                severity="error",
+                timeout=10,
+            )
         self.set_interval(1 / 20, self.tic)
 
     def on_unmount(self) -> None:
@@ -140,6 +148,10 @@ class Reproductor(App):
         self.cargar(Path(evento.path))
 
     def cargar(self, ruta: Path) -> None:
+        ruta = ruta.expanduser()
+        if not ruta.is_file():
+            self.notify("La pista seleccionada ya no existe", severity="error")
+            return
         self.peticion += 1
         self.datos = None
         self.ruta = ruta
@@ -150,13 +162,41 @@ class Reproductor(App):
         orden = ["ffmpeg", "-v", "quiet", "-i", str(ruta), "-vn",
                  "-f", "s16le", "-ac", "2", "-ar", str(FREC), "-"]
         try:
-            crudo = subprocess.run(orden, capture_output=True, check=True,
-                                   stdin=subprocess.DEVNULL).stdout
-        except (OSError, subprocess.CalledProcessError):
+            resultado = subprocess.run(orden, capture_output=True, check=True,
+                                       stdin=subprocess.DEVNULL)
+            crudo = resultado.stdout
+        except FileNotFoundError:
+            self.call_from_thread(
+                self.notify,
+                "FFmpeg no esta instalado o no esta en PATH",
+                severity="error",
+                timeout=10,
+            )
+            return
+        except subprocess.CalledProcessError:
             self.call_from_thread(self.notify, "No pude abrir ese archivo (¿ffmpeg?)",
                                   severity="error")
             return
-        datos = np.frombuffer(crudo, dtype=np.int16).reshape(-1, 2)
+        if not crudo:
+            self.call_from_thread(
+                self.notify,
+                "FFmpeg no produjo datos de audio",
+                severity="error",
+                timeout=10,
+            )
+            return
+        plano = np.frombuffer(crudo, dtype=np.int16)
+        if len(plano) % 2:
+            plano = plano[:-1]
+        if not len(plano):
+            self.call_from_thread(
+                self.notify,
+                "El archivo no contiene audio compatible",
+                severity="error",
+                timeout=10,
+            )
+            return
+        datos = plano.reshape(-1, 2)
         self.call_from_thread(self.empezar, datos, numero)
 
     def empezar(self, datos, numero: int) -> None:
@@ -205,7 +245,7 @@ class Reproductor(App):
             return
         pistas = sorted(p for p in self.ruta.parent.iterdir()
                         if p.suffix.lower() in AUDIO and not p.name.startswith("."))
-        if self.ruta in pistas:
+        if pistas and self.ruta in pistas:
             self.cargar(pistas[(pistas.index(self.ruta) + paso) % len(pistas)])
 
 
