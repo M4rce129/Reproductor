@@ -6,6 +6,7 @@
 #   4. Reproductor: CSS  -> colores y tamaños
 #   5. Reproductor: teclas, pantalla, audio y controles
 import ctypes
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -18,11 +19,13 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widget import Widget
-from textual.widgets import Button, DirectoryTree, Footer, Static
+from textual.widgets import Button, DirectoryTree, Footer, OptionList, Static
 
 # ===== 1. AJUSTES =====
 # FREC: muestras de audio por segundo. AUDIO: añade aquí más extensiones.
 FREC = 44100
+CD = "/dev/sr0"          # tu lector de CD
+COLCHON = 5 * FREC       # segundos de CD que se leen antes de empezar a sonar
 AUDIO = {".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".aac", ".wma"}
 
 
@@ -103,7 +106,7 @@ class Reproductor(App):
         background: ansi_default;
     }
     #izquierda { width: 40%; }
-    #controles, Explorador, Espectro {
+    #controles, Explorador, OptionList, Espectro {
         border: round ansi_blue;
         border-title-color: ansi_bright_cyan;
         padding: 0 1;
@@ -111,6 +114,11 @@ class Reproductor(App):
     #controles { height: 10; }
     Explorador:focus { border: round ansi_bright_cyan; }
     Espectro { width: 1fr; }
+    OptionList { display: none; }
+    OptionList > .option-list--option-highlighted {
+        background: ansi_blue;
+        color: ansi_bright_white;
+    }
     Explorador > .tree--cursor {
         background: ansi_blue;
         color: ansi_bright_white;
@@ -129,6 +137,8 @@ class Reproductor(App):
         Binding("p", "pista(-1)", "Anterior"),
         Binding("plus,+", "volumen(0.1)", "Vol+"),
         Binding("minus,-", "volumen(-0.1)", "Vol-"),
+        Binding("c", "ver_cd", "CD"),
+        Binding("h", "ver_archivos", "Archivos"),
         Binding("q", "quit", "Salir"),
     ]
 
@@ -143,6 +153,13 @@ class Reproductor(App):
         self.ruta = None
         self.peticion = 0
         self.stream = None
+        # datos del CD
+        self.titulo = ""
+        self.pistas_cd = {}       # número de pista -> sectores
+        self.pista_cd = None      # pista del CD que suena (None = archivo)
+        self.leidos = 0           # muestras ya disponibles
+        self.llenando = False     # True mientras junta audio
+        self.proceso = None       # cdparanoia en marcha
 
     # ===== 5. PANTALLA: el orden aquí es el orden en que aparece =====
     def compose(self) -> ComposeResult:
@@ -155,6 +172,7 @@ class Reproductor(App):
                         yield Button("Play/Pausa", id="pausa")
                         yield Button(">>", id="sig")
                 yield Explorador(self.carpeta)
+                yield OptionList()
             yield Espectro()
         yield Footer()
 
@@ -164,6 +182,7 @@ class Reproductor(App):
         self.query_one("#controles").border_title = "Controles"
         self.query_one(Explorador).border_title = "Archivos"
         self.query_one(Espectro).border_title = "Espectro"
+        self.query_one(OptionList).border_title = "CD"
         self.query_one(Explorador).focus()
         self.stream = sd.OutputStream(samplerate=FREC, channels=2, dtype="float32",
                                       callback=self.sonar,
@@ -172,6 +191,7 @@ class Reproductor(App):
         self.set_interval(1 / 15, self.tic)
 
     def on_unmount(self) -> None:
+        self.parar_carga()
         if self.stream:
             self.stream.close()
 
@@ -179,9 +199,13 @@ class Reproductor(App):
     def sonar(self, salida, frames, tiempo, estado) -> None:
         salida.fill(0)
         datos = self.datos
-        if datos is None or self.pausado:
+        if datos is None or self.pausado or self.llenando:
             return
-        trozo = datos[self.pos:self.pos + frames]
+        fin = min(self.pos + frames, self.leidos)
+        if fin < self.pos + frames and self.leidos < len(datos):
+            self.llenando = True  # el lector va atrasado: espera
+            return
+        trozo = datos[self.pos:fin]
         salida[:len(trozo)] = trozo * (self.volumen / 32768)
         self.pos += len(trozo)
 
@@ -189,12 +213,118 @@ class Reproductor(App):
     def on_directory_tree_file_selected(self, evento) -> None:
         self.cargar(Path(evento.path))
 
-    def cargar(self, ruta: Path) -> None:
+    # Detiene lo que se esté leyendo antes de cargar otra cosa.
+    def parar_carga(self) -> None:
         self.peticion += 1
         self.datos = None
+        if self.proceso:
+            self.proceso.kill()
+            self.proceso = None
+
+    def avisar_carga(self) -> None:
+        self.query_one("#info", Static).update(f"{self.titulo}\nCargando…")
+
+    def cargar(self, ruta: Path) -> None:
+        self.parar_carga()
         self.ruta = ruta
-        self.query_one("#info", Static).update(f"{ruta.name}\nCargando…")
+        self.pista_cd = None
+        self.titulo = ruta.name
+        self.avisar_carga()
         self.decodificar(ruta, self.peticion)
+
+    # ===== CD DE AUDIO =====
+    def action_ver_cd(self) -> None:
+        self.query_one(Explorador).display = False
+        lista = self.query_one(OptionList)
+        lista.display = True
+        lista.clear_options()
+        lista.add_option("Leyendo el disco…")
+        lista.focus()
+        self.leer_indice()
+
+    def action_ver_archivos(self) -> None:
+        self.query_one(OptionList).display = False
+        self.query_one(Explorador).display = True
+        self.query_one(Explorador).focus()
+
+    # Pregunta a cdparanoia cuántas pistas hay y cuánto mide cada una.
+    @work(thread=True)
+    def leer_indice(self) -> None:
+        try:
+            salida = subprocess.run(["cdparanoia", "-Q", "-d", CD],
+                                    capture_output=True, text=True, timeout=60,
+                                    stdin=subprocess.DEVNULL).stderr
+        except (OSError, subprocess.TimeoutExpired):
+            salida = ""
+        pistas = {int(n): int(sectores) for n, sectores in
+                  re.findall(r"^\s*(\d+)\.\s+(\d+)\s+\[", salida, re.M)}
+        self.call_from_thread(self.mostrar_indice, pistas)
+
+    def mostrar_indice(self, pistas) -> None:
+        self.pistas_cd = pistas
+        lista = self.query_one(OptionList)
+        lista.clear_options()
+        for numero, sectores in pistas.items():
+            minutos, segundos = divmod(sectores // 75, 60)
+            lista.add_option(f"♪ Pista {numero:02}   {minutos}:{segundos:02}")
+        if pistas:
+            lista.highlighted = 0
+        else:
+            lista.add_option("No pude leer el CD (pulsa c para reintentar)")
+
+    def on_option_list_option_selected(self, evento) -> None:
+        numeros = list(self.pistas_cd)
+        if evento.option_index < len(numeros):
+            self.cargar_pista(numeros[evento.option_index])
+
+    def cargar_pista(self, pista: int) -> None:
+        self.parar_carga()
+        self.pista_cd = pista
+        self.titulo = f"CD - Pista {pista:02}"
+        self.avisar_carga()
+        # reserva el espacio de toda la pista (1 sector = 588 muestras)
+        datos = np.zeros((self.pistas_cd[pista] * 588, 2), dtype=np.int16)
+        self.pos = 0
+        self.leidos = 0
+        self.llenando = True
+        self.pausado = False
+        self.datos = datos
+        self.leer_pista(pista, datos, self.peticion)
+
+    # Va rellenando "datos" mientras la canción ya puede sonar.
+    # -Z quita la corrección de errores para leer más rápido.
+    @work(thread=True)
+    def leer_pista(self, pista, datos, numero) -> None:
+        orden = ["cdparanoia", "-q", "-Z", "-d", CD, "-r", str(pista), "-"]
+        destino = memoryview(datos).cast("B")
+        hechos = 0
+        try:
+            proceso = subprocess.Popen(orden, stdout=subprocess.PIPE, bufsize=0,
+                                       stderr=subprocess.DEVNULL,
+                                       stdin=subprocess.DEVNULL)
+        except OSError:
+            proceso = None
+        if proceso:
+            if numero == self.peticion:
+                self.proceso = proceso
+            while numero == self.peticion and hechos < len(destino):
+                n = proceso.stdout.readinto(destino[hechos:hechos + 65536])
+                if not n:
+                    break
+                hechos += n
+                if numero == self.peticion:
+                    self.leidos = hechos // 4  # 4 bytes por muestra estéreo
+            proceso.kill()
+            proceso.wait()
+        if numero == self.peticion and hechos < len(destino):
+            self.call_from_thread(self.lectura_cortada, hechos // 4, numero)
+
+    def lectura_cortada(self, muestras, numero) -> None:
+        if numero != self.peticion:
+            return
+        self.datos = self.datos[:muestras] if muestras else None
+        if not muestras:
+            self.query_one("#info", Static).update("No pude leer la pista")
 
     # ffmpeg convierte el archivo a audio crudo, en segundo plano.
     @work(thread=True)
@@ -214,6 +344,8 @@ class Reproductor(App):
     def empezar(self, datos, numero: int) -> None:
         if numero == self.peticion:  # ignora cargas antiguas
             self.pos = 0
+            self.leidos = len(datos)
+            self.llenando = False
             self.pausado = False
             self.datos = datos
 
@@ -226,13 +358,17 @@ class Reproductor(App):
             if self.pos >= len(datos):
                 self.action_pista(1)
                 return
-            if not self.pausado:
+            # sale de la espera cuando ya hay suficiente audio leído
+            if self.llenando and self.leidos >= min(len(datos), self.pos + COLCHON):
+                self.llenando = False
+            if not self.pausado and not self.llenando:
                 muestras = datos[self.pos:self.pos + 4096]
             reloj = lambda n: "{}:{:02}".format(*divmod(int(n / FREC), 60))
             hecho = int(20 * self.pos / max(1, len(datos)))
-            estado = "⏸ Pausa" if self.pausado else "▶ Sonando"
+            estado = ("⏸ Pausa" if self.pausado else
+                      "… Leyendo" if self.llenando else "▶ Sonando")
             self.query_one("#info", Static).update(
-                f"{self.ruta.name}\n{estado}\n"
+                f"{self.titulo}\n{estado}\n"
                 f"{'━' * hecho}{'─' * (20 - hecho)}\n"
                 f"{reloj(self.pos)} / {reloj(len(datos))}   Vol {round(self.volumen * 100)}%"
             )
@@ -250,13 +386,20 @@ class Reproductor(App):
 
     def action_saltar(self, segundos: int) -> None:
         if self.datos is not None:
-            self.pos = max(0, min(len(self.datos), self.pos + segundos * FREC))
+            # no se puede saltar más allá de lo que ya se ha leído
+            self.pos = max(0, min(self.leidos, self.pos + segundos * FREC))
 
     def action_volumen(self, cambio: float) -> None:
         self.volumen = max(0.0, min(1.0, self.volumen + cambio))
 
     # paso = 1 siguiente, -1 anterior (orden alfabético de la carpeta).
     def action_pista(self, paso: int) -> None:
+        if self.pista_cd is not None:
+            numeros = list(self.pistas_cd)
+            if self.pista_cd in numeros:
+                i = (numeros.index(self.pista_cd) + paso) % len(numeros)
+                self.cargar_pista(numeros[i])
+            return
         if not self.ruta:
             return
         pistas = sorted(p for p in self.ruta.parent.iterdir()
