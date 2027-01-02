@@ -21,6 +21,8 @@ from textual.containers import Horizontal, Vertical
 from textual.widget import Widget
 from textual.widgets import Button, DirectoryTree, Footer, OptionList, Static
 
+from bluetooth_mode import BluetoothModeError, set_bluetooth_sink_mode
+
 # * 1. AJUSTES
 # FREC define la frecuencia de salida y AUDIO contiene las extensiones admitidas.
 FREC = 44100
@@ -136,6 +138,7 @@ class Reproductor(App):
         Binding("p", "pista(-1)", "Anterior"),
         Binding("plus,+", "volumen(0.1)", "Vol+"),
         Binding("minus,-", "volumen(-0.1)", "Vol-"),
+        Binding("b", "bluetooth", "Bluetooth"),
         Binding("c", "ver_cd", "CD"),
         Binding("h", "ver_archivos", "Archivos"),
         Binding("q", "quit", "Salir"),
@@ -159,6 +162,8 @@ class Reproductor(App):
         self.leidos = 0           # Cantidad de muestras disponibles para reproducir.
         self.llenando = False     # Indica que se espera el relleno del búfer.
         self.proceso = None       # Referencia al proceso activo de cdparanoia.
+        self.bluetooth_activo = False
+        self.bluetooth_cambiando = False
 
     # * 5. PANTALLA
     def compose(self) -> ComposeResult:
@@ -189,8 +194,43 @@ class Reproductor(App):
 
     def on_unmount(self) -> None:
         self.parar_carga()
+        if self.bluetooth_activo:
+            try:
+                set_bluetooth_sink_mode(False)
+            except BluetoothModeError as error:
+                self.log.error("No se pudo desactivar el modo Bluetooth al salir: %s", error)
         if self.stream:
             self.stream.close()
+
+    # * Activa la visibilidad Bluetooth para emparejar un teléfono como fuente de audio.
+    def action_bluetooth(self) -> None:
+        if self.bluetooth_cambiando:
+            self.notify("Espera a que termine el cambio de Bluetooth.")
+            return
+        self.bluetooth_cambiando = True
+        self.cambiar_modo_bluetooth(not self.bluetooth_activo)
+
+    @work(thread=True)
+    def cambiar_modo_bluetooth(self, activar: bool) -> None:
+        try:
+            set_bluetooth_sink_mode(activar)
+        except BluetoothModeError as error:
+            self.call_from_thread(self.finalizar_cambio_bluetooth, activar, str(error))
+            return
+        self.call_from_thread(self.finalizar_cambio_bluetooth, activar, None)
+
+    def finalizar_cambio_bluetooth(self, activar: bool, error: str | None) -> None:
+        self.bluetooth_cambiando = False
+        if error:
+            self.notify(error, severity="error", timeout=10)
+            return
+        self.bluetooth_activo = activar
+        mensaje = (
+            "Modo bocina activo. Empareja tu teléfono desde los ajustes Bluetooth."
+            if activar
+            else "Modo bocina desactivado; el equipo ya no es visible ni acepta nuevos emparejamientos."
+        )
+        self.notify(mensaje, timeout=8)
 
     # ! Callback de audio: mantener esta función rápida y sin operaciones bloqueantes.
     def sonar(self, salida, frames, tiempo, estado) -> None:
