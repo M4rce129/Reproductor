@@ -1,3 +1,6 @@
+# Solo dependencias de Python; instalar con: python -m pip install -r requirements.txt
+# BlueZ, PipeWire y sus complementos se instalan con el gestor del sistema;
+# consulta las instrucciones Debian/Ubuntu del README.md.
 numpy
 sounddevice
 rich

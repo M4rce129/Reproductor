@@ -32,6 +32,22 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
+### Después de hacer `git pull` en otra computadora
+
+`git pull` descarga el código, pero no instala dependencias. Activa el entorno
+virtual de esa computadora y actualiza las bibliotecas de Python:
+
+```bash
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+Los requisitos de Bluetooth son paquetes del sistema, no de `pip`. Instala
+`bluez`, `pipewire-pulse`, `wireplumber` y `libspa-0.2-bluetooth` una vez en
+cada computadora con Debian/Ubuntu, usando el comando `apt` de arriba. Si el
+entorno virtual aún no existe, créalo primero con los pasos de la sección
+anterior.
+
 ## Iniciar el reproductor
 
 ```bash
