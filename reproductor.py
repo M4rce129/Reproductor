@@ -31,8 +31,7 @@ AUDIO = {".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".aac", ".wma"}
 
 # ===== Silenciar avisos (no hace falta tocarlo) =====
 # evita que los avisos de ALSA se escriban encima de la interfaz
-MANEJADOR = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_int,
-                             ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p)
+MANEJADOR = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_int,ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p)
 def _callar(*_):
     pass
 CALLAR = MANEJADOR(_callar)
@@ -184,9 +183,7 @@ class Reproductor(App):
         self.query_one(Espectro).border_title = "Espectro"
         self.query_one(OptionList).border_title = "CD"
         self.query_one(Explorador).focus()
-        self.stream = sd.OutputStream(samplerate=FREC, channels=2, dtype="float32",
-                                      callback=self.sonar,
-                                      blocksize=2048, latency="high")
+        self.stream = sd.OutputStream(samplerate=FREC, channels=2, dtype="float32",callback=self.sonar,blocksize=2048, latency="high")
         self.stream.start()
         self.set_interval(1 / 15, self.tic)
 
@@ -256,8 +253,7 @@ class Reproductor(App):
                                     stdin=subprocess.DEVNULL).stderr
         except (OSError, subprocess.TimeoutExpired):
             salida = ""
-        pistas = {int(n): int(sectores) for n, sectores in
-                  re.findall(r"^\s*(\d+)\.\s+(\d+)\s+\[", salida, re.M)}
+        pistas = {int(n): int(sectores) for n, sectores in re.findall(r"^\s*(\d+)\.\s+(\d+)\s+\[", salida, re.M)}
         self.call_from_thread(self.mostrar_indice, pistas)
 
     def mostrar_indice(self, pistas) -> None:
@@ -299,9 +295,7 @@ class Reproductor(App):
         destino = memoryview(datos).cast("B")
         hechos = 0
         try:
-            proceso = subprocess.Popen(orden, stdout=subprocess.PIPE, bufsize=0,
-                                       stderr=subprocess.DEVNULL,
-                                       stdin=subprocess.DEVNULL)
+            proceso = subprocess.Popen(orden, stdout=subprocess.PIPE, bufsize=0,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL)
         except OSError:
             proceso = None
         if proceso:
@@ -329,14 +323,11 @@ class Reproductor(App):
     # ffmpeg convierte el archivo a audio crudo, en segundo plano.
     @work(thread=True)
     def decodificar(self, ruta: Path, numero: int) -> None:
-        orden = ["ffmpeg", "-v", "quiet", "-i", str(ruta), "-vn",
-                 "-f", "s16le", "-ac", "2", "-ar", str(FREC), "-"]
+        orden = ["ffmpeg", "-v", "quiet", "-i", str(ruta), "-vn","-f", "s16le", "-ac", "2", "-ar", str(FREC), "-"]
         try:
-            crudo = subprocess.run(orden, capture_output=True, check=True,
-                                   stdin=subprocess.DEVNULL).stdout
+            crudo = subprocess.run(orden, capture_output=True, check=True, stdin=subprocess.DEVNULL).stdout
         except (OSError, subprocess.CalledProcessError):
-            self.call_from_thread(self.notify, "No pude abrir ese archivo (¿ffmpeg?)",
-                                  severity="error")
+            self.call_from_thread(self.notify, "No pude abrir ese archivo (¿ffmpeg?)",severity="error")
             return
         datos = np.frombuffer(crudo, dtype=np.int16).reshape(-1, 2)
         self.call_from_thread(self.empezar, datos, numero)
@@ -365,8 +356,7 @@ class Reproductor(App):
                 muestras = datos[self.pos:self.pos + 4096]
             reloj = lambda n: "{}:{:02}".format(*divmod(int(n / FREC), 60))
             hecho = int(20 * self.pos / max(1, len(datos)))
-            estado = ("⏸ Pausa" if self.pausado else
-                      "… Leyendo" if self.llenando else "▶ Sonando")
+            estado = ("⏸ Pausa" if self.pausado else"… Leyendo" if self.llenando else "▶ Sonando")
             self.query_one("#info", Static).update(
                 f"{self.titulo}\n{estado}\n"
                 f"{'━' * hecho}{'─' * (20 - hecho)}\n"
