@@ -38,6 +38,16 @@ python -m pip install -r requirements.txt
 python reproductor.py [carpeta]
 ```
 
+## Organización del código
+
+- `reproductor.py`: interfaz Textual y coordinación de la reproducción.
+- `configuracion.py`: frecuencia, formatos, lector de CD y ajustes compartidos.
+- `archivos_audio.py`: búsqueda y decodificación de archivos locales.
+- `cd_audio.py`: consulta del disco e inicio de lectura de pistas.
+- `widgets_audio.py`: explorador de archivos y visualizador de espectro.
+- `bluetooth_mode.py`: activa y desactiva el modo receptor de BlueZ.
+- `tests/`: pruebas automáticas de las funciones independientes.
+
 Atajos principales:
 
 - `B`: activar o desactivar el modo receptor Bluetooth.

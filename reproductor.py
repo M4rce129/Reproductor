@@ -1,106 +1,24 @@
-"""Reproductor de música en terminal.  Uso: python reproductor.py [carpeta]"""
-# * MAPA DEL ARCHIVO
-#   1. Ajustes           -> formatos de audio
-#   2. Explorador        -> lista de archivos
-#   3. Espectro          -> las barras
-#   4. Reproductor: CSS  -> colores y tamaños
-#   5. Reproductor: teclas, pantalla, audio y controles
-import ctypes
-import re
+"""Punto de entrada y coordinación de la interfaz del reproductor."""
 import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
-from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.widget import Widget
-from textual.widgets import Button, DirectoryTree, Footer, OptionList, Static
+from textual.widgets import Button, Footer, OptionList, Static
 
+from archivos_audio import decodificar_archivo, listar_pistas
 from bluetooth_mode import BluetoothModeError, set_bluetooth_sink_mode
-
-# * 1. AJUSTES
-# FREC define la frecuencia de salida y AUDIO contiene las extensiones admitidas.
-FREC = 44100
-# ? Permitir seleccionar una unidad de CD cuando el sistema tenga varias.
-CD = "/dev/sr0"
-# TODO: Convertir el colchón configurable y validar su valor.
-COLCHON = 5 * FREC
-AUDIO = {".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".aac", ".wma"}
+from cd_audio import iniciar_lectura_pista, leer_indice
+from configuracion import CD, COLCHON, FREC
+from widgets_audio import Espectro, Explorador
 
 
-# * SILENCIAR AVISOS DE ALSA
-# ! Esta llamada solo está disponible en Linux y se omite de forma segura en otros sistemas.
-MANEJADOR = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_int,ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p)
-def _callar(*_):
-    pass
-CALLAR = MANEJADOR(_callar)
-try:
-    ctypes.CDLL("libasound.so.2").snd_lib_error_set_handler(CALLAR)
-except (OSError, AttributeError):
-    pass
-
-
-# * 2. EXPLORADOR
-# Oculta elementos privados y muestra solo carpetas y formatos de audio admitidos.
-class Explorador(DirectoryTree):
-    ICON_NODE = "▶ "
-    ICON_NODE_EXPANDED = "▼ "
-    ICON_FILE = "♪ "
-
-    def filter_paths(self, paths):
-        return [p for p in paths if not p.name.startswith(".")
-                and (p.is_dir() or p.suffix.lower() in AUDIO)]
-
-
-# * 3. ESPECTRO
-class Espectro(Widget):
-    niveles = None
-
-    # * Convierte una ventana de audio en alturas normalizadas de 0 a 1.
-    def actualizar(self, muestras) -> None:
-        ancho = max(1, self.content_size.width // 2)
-        nuevos = np.zeros(ancho)
-        if muestras is not None and len(muestras) == 4096:
-            mono = muestras.mean(axis=1) / 32768
-            fft = np.abs(np.fft.rfft(mono * np.hanning(4096))) / 1024
-            # Las barras distribuyen 40 Hz a 16 kHz entre las columnas disponibles.
-            bordes = np.geomspace(40, 16000, ancho + 1) * 4096 / FREC
-            for i in range(ancho):
-                a = int(bordes[i])
-                b = max(a + 1, int(bordes[i + 1]))
-                db = 20 * np.log10(fft[a:b].max() + 1e-9)
-                # TODO: Exponer la sensibilidad del espectro como ajuste configurable.
-                nuevos[i] = np.clip((db + 60) / 60, 0, 1)
-        if self.niveles is None or len(self.niveles) != ancho:
-            self.niveles = np.zeros(ancho)
-        # Las barras alcanzan su máximo inmediatamente y bajan suavemente.
-        self.niveles = np.maximum(nuevos, self.niveles * 0.85)
-        self.refresh()
-
-    # * Dibuja las barras de arriba hacia abajo.
-    def render(self) -> Text:
-        alto = self.content_size.height
-        texto = Text(no_wrap=True)
-        if self.niveles is None:
-            return texto
-        for fila in range(alto - 1, -1, -1):
-            linea = ""
-            for nivel in self.niveles:
-                relleno = int(np.clip(nivel * alto - fila, 0, 1) * 8)
-                linea += " ▁▂▃▄▅▆▇█"[relleno] + " "
-            parte = fila / max(1, alto)
-            # Los colores representan intensidad alta, media y baja.
-            color = "bright_white" if parte > 0.75 else "bright_cyan" if parte > 0.4 else "blue"
-            texto.append(linea + ("\n" if fila else ""), style=color)
-        return texto
-
-
-# * 4. APLICACIÓN
+# * APLICACIÓN
 class Reproductor(App):
     # ! Las propiedades CSS son Textual CSS; no añadir comentarios dentro del bloque CSS.
     CSS = """
@@ -144,7 +62,7 @@ class Reproductor(App):
         Binding("q", "quit", "Salir"),
     ]
 
-    # * Estado compartido entre archivos locales y pistas de CD.
+    # * Estado compartido entre archivos locales, CD y controles de la interfaz.
     def __init__(self, carpeta: str) -> None:
         super().__init__()
         self.carpeta = carpeta
@@ -165,7 +83,7 @@ class Reproductor(App):
         self.bluetooth_activo = False
         self.bluetooth_cambiando = False
 
-    # * 5. PANTALLA
+    # * PANTALLA Y CICLO DE VIDA
     def compose(self) -> ComposeResult:
         with Horizontal():
             with Vertical(id="izquierda"):
@@ -284,16 +202,13 @@ class Reproductor(App):
         self.query_one(Explorador).display = True
         self.query_one(Explorador).focus()
 
-    # * Consulta el índice del CD y convierte los sectores a pistas utilizables.
+    # * CD: consulta el índice y convierte sectores en pistas utilizables.
     @work(thread=True)
     def leer_indice(self) -> None:
         try:
-            salida = subprocess.run(["cdparanoia", "-Q", "-d", CD],
-                                    capture_output=True, text=True, timeout=60,
-                                    stdin=subprocess.DEVNULL).stderr
+            pistas = leer_indice(CD)
         except (OSError, subprocess.TimeoutExpired):
-            salida = ""
-        pistas = {int(n): int(sectores) for n, sectores in re.findall(r"^\s*(\d+)\.\s+(\d+)\s+\[", salida, re.M)}
+            pistas = {}
         self.call_from_thread(self.mostrar_indice, pistas)
 
     def mostrar_indice(self, pistas) -> None:
@@ -331,11 +246,10 @@ class Reproductor(App):
     # TODO: Hacer configurable -Z y añadir un modo con corrección completa.
     @work(thread=True)
     def leer_pista(self, pista, datos, numero) -> None:
-        orden = ["cdparanoia", "-q", "-Z", "-d", CD, "-r", str(pista), "-"]
         destino = memoryview(datos).cast("B")
         hechos = 0
         try:
-            proceso = subprocess.Popen(orden, stdout=subprocess.PIPE, bufsize=0,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL)
+            proceso = iniciar_lectura_pista(pista, CD)
         except OSError:
             proceso = None
         if proceso:
@@ -363,13 +277,11 @@ class Reproductor(App):
     # * Decodifica archivos locales con ffmpeg en un hilo secundario.
     @work(thread=True)
     def decodificar(self, ruta: Path, numero: int) -> None:
-        orden = ["ffmpeg", "-v", "quiet", "-i", str(ruta), "-vn","-f", "s16le", "-ac", "2", "-ar", str(FREC), "-"]
         try:
-            crudo = subprocess.run(orden, capture_output=True, check=True, stdin=subprocess.DEVNULL).stdout
+            datos = decodificar_archivo(ruta)
         except (OSError, subprocess.CalledProcessError):
             self.call_from_thread(self.notify, "No pude abrir ese archivo (¿ffmpeg?)",severity="error")
             return
-        datos = np.frombuffer(crudo, dtype=np.int16).reshape(-1, 2)
         self.call_from_thread(self.empezar, datos, numero)
 
     def empezar(self, datos, numero: int) -> None:
@@ -431,8 +343,7 @@ class Reproductor(App):
             return
         if not self.ruta:
             return
-        pistas = sorted(p for p in self.ruta.parent.iterdir()
-                        if p.suffix.lower() in AUDIO and not p.name.startswith("."))
+        pistas = listar_pistas(self.ruta.parent)
         if self.ruta in pistas:
             self.cargar(pistas[(pistas.index(self.ruta) + paso) % len(pistas)])
 
